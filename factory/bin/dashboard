@@ -1,0 +1,687 @@
+#!/usr/bin/env python3
+"""Serve the software-factory dashboard.
+
+Usage: factory/bin/dashboard [--port 8000] [--state DIR]
+
+  /, /dashboard.html   factory/dashboard.html
+  /state.json          every repo's jobs and specs, with what the page shows: round
+                       verdicts, files, owner feedback, queue notes, idle and active time,
+                       and each job's newest agent tool call
+  /data/<path>         files under the state dir (directory listings included)
+  anything else        404
+
+The state dir defaults to <home repo>/agent-context/factory. The server binds
+to 127.0.0.1 only and refuses any path that resolves outside the state dir.
+It reads a file again only when its size or modification time changed, and
+reads a transcript only from where it stopped last time.
+"""
+import argparse
+import calendar
+import errno
+import fcntl
+import http.server
+import io
+import json
+import os
+import re
+import sys
+import threading
+import time
+import urllib.parse
+from pathlib import Path
+
+sys.dont_write_bytecode = True
+from factory_lib import CONFIG, _prompt_text, transcripts_dir  # noqa: E402
+
+HERE = os.path.dirname(os.path.realpath(__file__))
+HOME_REPO = os.path.dirname(os.path.dirname(HERE))
+DASHBOARD = os.path.join(os.path.dirname(HERE), "dashboard.html")
+
+# The page asks for this version; a server started before a page change answers
+# with an older one, and the page says to restart it.
+VERSION = 3
+# Agents go quiet during a long command (10 minutes at most). A longer gap
+# between their messages is waiting (on the owner, or a stopped run), not work.
+ACTIVE_GAP_S = 15 * 60
+QUESTION_CHARS = 900
+LIVE = {"build", "gate", "review", "approve", "merging"}
+# After a step ends, the run starts the next one within seconds (the longest gap seen is 8 s).
+# For SETTLE_S the job still counts as working, so a card does not blink at each hand-off;
+# after HANDOFF_S with nothing started, it is not running.
+SETTLE_S = 10
+# What holds a job's lock in each live stage: `gate` runs the checks, `job merge` syncs, gates and merges.
+COMMAND = {"gate": "gate: running the repo's checks", "approve": "job merge: syncing, gating and merging",
+           "merging": "job merge: syncing, gating and merging"}
+HANDOFF_S = 60
+
+
+def _iso_seconds(stamp):
+    """Epoch seconds of an ISO-8601 UTC time such as 2026-12-10T08:25:03.146Z."""
+    m = re.match(r"(\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d)(\.\d+)?", stamp or "")
+    if not m:
+        return None
+    return calendar.timegm(time.strptime(m[1], "%Y-%m-%dT%H:%M:%S")) + float(m[2] or 0)
+
+
+def _stat(path):
+    try:
+        return os.stat(path)
+    except OSError:
+        return None
+
+
+def locked(path):
+    """Whether a factory command holds this job or spec lock now. Never waits.
+
+    `job` and `gate` hold the folder's `.lock` exclusively until they exit, so a shared
+    lock that fails at once means one is at work.
+    """
+    try:
+        f = open(path, "rb")
+    except OSError:
+        return False
+    with f:
+        try:
+            fcntl.flock(f, fcntl.LOCK_SH | fcntl.LOCK_NB)
+        except BlockingIOError:
+            return True
+        except OSError:
+            return False
+        fcntl.flock(f, fcntl.LOCK_UN)
+    return False
+
+
+def run_state(is_locked, t, events, now, waits_for_owner=False):
+    """Whether anything works on a job or spec now: {"state": "working" | "starting" | "stopped"}.
+
+    Only a factory command that holds the lock, or an agent that has not stopped, is work.
+    A live stage alone is not: `job decide` and a stopped run both leave jobs in one.
+    `events` are the times the run last acted on the record, such as a job.json write.
+    """
+    if is_locked:
+        return {"state": "working"}
+    open_last = t.get("open_last") or 0
+    if open_last and now - open_last <= ACTIVE_GAP_S:
+        return {"state": "working"}
+    last = max([t.get("ended") or 0] + events)
+    if open_last and open_last >= last:  # its newest agent went quiet without stopping
+        return {"state": "stopped", "why": "quiet", "since_s": int(now - open_last)}
+    gap = max(0, int(now - last))
+    if waits_for_owner and not t.get("agents"):
+        return {"state": "stopped", "why": "owner", "since_s": gap}
+    if gap <= SETTLE_S:
+        return {"state": "working"}
+    if gap <= HANDOFF_S:
+        return {"state": "starting", "since_s": gap}
+    return {"state": "stopped", "why": "idle" if t.get("agents") else "unstarted", "since_s": gap}
+
+
+def command_action(folder, what, now):
+    """The action line while a factory command holds the lock: the command, since it took the lock."""
+    st = _stat(folder / ".lock")  # `job` and `gate` open it for writing as they lock it
+    return {"who": "factory", "what": what, "age_s": max(0, int(now - st.st_mtime)) if st else 0}
+
+
+NO_ACTIVITY = {"last": 0, "stamps": [], "action": None, "open_last": 0, "ended": 0, "agents": 0}
+
+
+ACTION_CHARS = 140
+PATH_TOOLS = {"Read", "Edit", "MultiEdit", "Write", "NotebookEdit"}
+
+
+def describe(name, args):
+    """One line for a tool call, such as `Edit /abs/src/x.ts` or a Bash command's description."""
+    a = args if isinstance(args, dict) else {}
+    path = a.get("file_path") or a.get("notebook_path")
+    if name in PATH_TOOLS and path:
+        text = f"{name} {path}"
+    elif name == "Bash":
+        text = a.get("description") or re.sub(r"^cd \S+ && ", "", a.get("command") or "")
+    elif name in {"Grep", "Glob"}:
+        text = f"{name} {a.get('pattern') or ''}"
+    elif name == "Skill":
+        text = f"Skill {a.get('skill') or ''}"
+    elif name in {"Agent", "Task"}:
+        text = f"Agent: {a.get('description') or ''}"
+    elif name == "SubagentHandback":
+        text = f"Handed back: {a.get('message') or ''}"
+    else:
+        text = name.split("__")[-1]
+    text = (text.strip().splitlines() or [""])[0]
+    return text if len(text) <= ACTION_CHARS else text[:ACTION_CHARS - 1] + "…"
+
+
+def role(agent_type):
+    """`factory-reviewer-spec` → `spec reviewer`; `factory-builder` → `builder`."""
+    name = (agent_type or "").removeprefix("factory-")
+    if not name:
+        return None
+    if name.startswith("reviewer-"):
+        return f"{name.removeprefix('reviewer-')} reviewer"
+    return "PR writer" if name == "pr-writer" else name.replace("-", " ")
+
+
+class Files:
+    """First lines, text and JSON of state files, read again only when one changes."""
+
+    def __init__(self):
+        self._cache = {}
+
+    def _read(self, path, kind, reader):
+        st = _stat(path)
+        if st is None:
+            return None
+        key = (str(path), kind)
+        stamp = (st.st_mtime_ns, st.st_size)
+        hit = self._cache.get(key)
+        if hit and hit[0] == stamp:
+            return hit[1]
+        try:
+            value = reader(path)
+        except (OSError, ValueError):
+            return None
+        self._cache[key] = (stamp, value)
+        return value
+
+    def text(self, path):
+        return self._read(path, "text", lambda p: Path(p).read_text(errors="replace"))
+
+    def first(self, path):
+        text = self.text(path)
+        return None if text is None else text.split("\n", 1)[0].strip()
+
+    def json(self, path):
+        return self._read(path, "json", lambda p: json.loads(Path(p).read_text()))
+
+
+class Transcripts:
+    """Which job or spec each subagent transcript works on, and when it wrote.
+
+    A transcript's first prompt starts with the job's header, which names its
+    `Job folder:` or `Spec folder:`. Each file is read from where the last read
+    stopped, so a poll costs only the lines written since.
+    """
+
+    JOB = re.compile(r"Job folder: \S*/([^/\s]+)/jobs/([^/\s]+)/")
+    SPEC = re.compile(r"Spec folder: \S*/([^/\s]+)/specs/(\d+)/")
+
+    def __init__(self):
+        self._seen = {}  # path -> {"key", "offset", "stamps", "mtime"}
+
+    def _key(self, line):
+        try:
+            text = _prompt_text(line)
+        except (ValueError, KeyError, TypeError):
+            return None
+        m = self.JOB.search(text)
+        if m:
+            return f"{m[1]}/{m[2]}"
+        m = self.SPEC.search(text)
+        return f"{m[1]}/spec-{m[2]}" if m else None
+
+    @staticmethod
+    def _role(path):
+        """The agent's role, from the `.meta.json` file beside its transcript."""
+        try:
+            meta = json.loads(Path(path).with_suffix(".meta.json").read_text())
+        except (OSError, ValueError):
+            return None
+        return role(meta.get("agentType")) if isinstance(meta, dict) else None
+
+    def _update(self, path, st):
+        t = self._seen.get(path)
+        if t is None or st.st_size < t["offset"]:
+            t = self._seen[path] = {"key": None, "known": False, "offset": 0, "stamps": [], "mtime": 0,
+                                    "role": None, "action": None, "open": False, "ended": 0}
+        t["mtime"] = st.st_mtime
+        if (t["known"] and t["key"] is None) or st.st_size == t["offset"]:
+            return t
+        with open(path, "rb") as f:
+            if not t["known"]:
+                first = f.readline()
+                if not first.endswith(b"\n"):
+                    return t  # still being written: read it again next time
+                t["key"], t["known"] = self._key(first.decode("utf-8", "replace")), True
+                if t["key"] is None:
+                    return t  # not a factory agent: never read again
+                t["role"] = self._role(path)
+            f.seek(t["offset"])
+            chunk = f.read()
+        end = chunk.rfind(b"\n") + 1  # a line still being written waits for the next read
+        for line in chunk[:end].splitlines():
+            try:
+                entry = json.loads(line)
+                stamp = _iso_seconds(entry.get("timestamp"))
+            except (ValueError, AttributeError):
+                continue
+            if not stamp:
+                continue
+            t["stamps"].append(stamp)
+            # An agent at rest ends on its SubagentStop hook; a resumed one writes on after it.
+            hook = entry.get("attachment") if entry.get("type") == "attachment" else None
+            if isinstance(hook, dict) and hook.get("hookEvent") == "SubagentStop" \
+                    and "blocking" not in str(hook.get("type")) and hook.get("exitCode") != 2:
+                t["open"], t["ended"] = False, stamp
+            else:
+                t["open"] = True
+            content = (entry.get("message") or {}).get("content") if entry.get("type") == "assistant" else None
+            calls = [c for c in content if isinstance(c, dict) and c.get("type") == "tool_use"] \
+                if isinstance(content, list) else []
+            if calls:
+                t["action"] = {"at": stamp, "who": t["role"],
+                               "what": describe(calls[-1].get("name") or "", calls[-1].get("input"))}
+        t["offset"] += end
+        return t
+
+    def scan(self):
+        """For every job and spec: its agents' newest write, message times and newest tool call,
+        how many agents it had, when the last one stopped, and the newest write of one still open."""
+        out = {}
+        for path in transcripts_dir().glob("*/subagents/agent-*.jsonl"):
+            st = _stat(path)
+            if st is None:
+                continue
+            try:
+                t = self._update(str(path), st)
+            except OSError:
+                continue
+            if t["key"]:
+                o = out.setdefault(t["key"], dict(NO_ACTIVITY, stamps=[]))
+                o["last"] = max(o["last"], t["mtime"])
+                o["agents"] += 1
+                o["ended"] = max(o["ended"], t["ended"])
+                if t["open"]:
+                    o["open_last"] = max(o["open_last"], t["mtime"])
+                o["stamps"].extend(t["stamps"])
+                if t["action"] and (o["action"] is None or t["action"]["at"] > o["action"]["at"]):
+                    o["action"] = t["action"]
+        return out
+
+
+def active_seconds(stamps):
+    """Time the agents worked: gaps of up to ACTIVE_GAP_S between messages, summed."""
+    total, prev = 0.0, None
+    for s in sorted(stamps):
+        if prev is not None and s - prev <= ACTIVE_GAP_S:
+            total += s - prev
+        prev = s
+    return int(total)
+
+
+def verdict(line):
+    if line is None:
+        return "pending"
+    m = re.fullmatch(r"(?:VERDICT|GATE):\s*(PASS|CHANGES|FAIL)", line)
+    return m[1] if m else "invalid"
+
+
+def section(text, *headings):
+    """The first `## heading` section that exists, or None."""
+    for h in headings:
+        m = re.search(rf"^##\s+{re.escape(h)}\s*\n(.*?)(?=^##\s|\Z)", text, re.M | re.S)
+        if m and m[1].strip():
+            return m[1].strip()
+    return None
+
+
+def subdirs(folder):
+    if not folder.is_dir():
+        return []
+    return sorted(p for p in folder.iterdir() if p.is_dir() and not p.name.startswith("."))
+
+
+def clip(text, n=QUESTION_CHARS):
+    text = (text or "").strip()
+    return text if len(text) <= n else text[:n].rsplit(" ", 1)[0] + " …"
+
+
+class State:
+    def __init__(self, state_dir):
+        self.dir = Path(state_dir)
+        self.files = Files()
+        self.transcripts = Transcripts()
+        self.lock = threading.Lock()
+
+    def listing(self, folder):
+        """The .md and .log files of a job or spec folder and its round folders."""
+        out = []
+        for path in sorted(folder.glob("*")) + sorted(folder.glob("*/*")):
+            if path.suffix not in {".md", ".log"} or not path.is_file():
+                continue
+            st = _stat(path)
+            if st is None:
+                continue
+            rel = path.relative_to(folder).as_posix()
+            out.append({"path": rel, "mtime": st.st_mtime, "size": st.st_size,
+                        "first": self.files.first(path) if path.suffix == ".md" else None})
+        return out
+
+    def round_births(self, folder, prefix):
+        births = {}
+        for d in folder.glob(f"{prefix}-*"):
+            st = _stat(d)
+            if st and d.name.split("-")[-1].isdigit():
+                births[int(d.name.split("-")[-1])] = getattr(st, "st_birthtime", st.st_ctime)
+        return births
+
+    def job(self, repo, folder, activity, now):
+        job = self.files.json(folder / "job.json")
+        if not isinstance(job, dict):
+            return None
+        job = dict(job, repo=repo)
+        files = self.listing(folder)
+        feedback = sorted((f for f in files if re.fullmatch(r"feedback-\d+\.md", f["path"])),
+                          key=lambda f: int(re.findall(r"\d+", f["path"])[0]))
+        # The round each feedback answered: from job.json, or for a job from before
+        # `feedback_rounds`, from times. Feedback starts a new round, so its file is
+        # newer than the round it answers and older than the round it starts.
+        recorded = job.get("feedback_rounds") or []
+        births = self.round_births(folder, "round")
+        answered = {}
+        for k, f in enumerate(feedback, 1):
+            if k <= len(recorded):
+                answered[recorded[k - 1]] = k
+                continue
+            before = [n for n, b in births.items() if b < f["mtime"]]
+            if before:
+                answered[max(before)] = k
+        reviewers = list((job.get("agents") or {}).get("reviewers") or {})
+        rounds = []
+        for n in range(1, (job.get("round") or 0) + 1):
+            rd = folder / f"round-{n}"
+            gate = verdict(self.files.first(rd / "checks.md"))
+            rounds.append({
+                "n": n,
+                "gate": gate,
+                "reviews": {r: verdict(self.files.first(rd / f"review-{r}.md")) for r in reviewers}
+                if gate == "PASS" else {},
+                # No gate in a round that is over: the builder stopped with STATUS: BLOCKED.
+                "blocked": gate == "pending" and (n < job["round"] or job.get("stage") in {"needs-human", "rejected"}),
+                "feedback": answered.get(n),  # the feedback-<k>.md that answered this round's escalation
+            })
+        key = f"{repo}/{job['id']}"
+        t = activity.get(key, NO_ACTIVITY)
+        written = _stat(folder / "job.json").st_mtime
+        last = max([t["last"]] + [f["mtime"] for f in files] + [written])
+        live = job.get("stage") in LIVE
+        is_locked = live and locked(folder / ".lock")
+        job.update(
+            rounds=rounds, files=files + self.fix_inputs(repo, job), feedback_count=len(feedback),
+            idle_s=max(0, int(now - last)), active_s=active_seconds(t["stamps"]),
+            wall_s=self.wall(job, now),
+            action=(command_action(folder, COMMAND.get(job["stage"], "a factory command is running"), now)
+                    if is_locked else self.action(t.get("action"), job, now)) if live else None,
+            # A fix job made from the owner's decisions waits for their yes before its first agent.
+            run=run_state(is_locked, t, [written], now, waits_for_owner=bool(job.get("owner"))) if live else None,
+        )
+        if job.get("stage") == "needs-human":
+            text = self.files.text(folder / "decision.md") or ""
+            body = text.split("\n", 1)[1] if "\n" in text else ""
+            job["question"] = clip(section(body, "For the human", "Why", "Summary") or body)
+        if job.get("stage") == "rejected":
+            text = self.files.text(folder / "rejection.md") or ""
+            job["reason"] = clip(text.split("\n", 1)[1] if "\n" in text else "")
+        return job
+
+    def fix_inputs(self, repo, job):
+        """A review-fix job's findings: the spec's final-review files its ticket names.
+
+        The same rule as `job finish-spec`: checks.md when the gate failed, else each
+        review that asked for changes. Each is listed as `final-<n>/<name>`, with `src`,
+        its path under the state dir, because it lives in the spec's folder.
+        """
+        n = job.get("final_round")
+        if job.get("kind") != "fix" or not n:
+            return []
+        rel = f"{repo}/specs/{job.get('spec')}/final-{n}"
+        folder = self.dir / rel
+        if verdict(self.files.first(folder / "checks.md")) == "FAIL":
+            names = ["checks.md", "checks.log"]
+        else:
+            names = sorted(p.name for p in folder.glob("review-*.md")
+                           if verdict(self.files.first(p)) == "CHANGES")
+        out = []
+        for name in names:
+            st = _stat(folder / name)
+            if st is not None:
+                out.append({"path": f"final-{n}/{name}", "src": f"{rel}/{name}", "mtime": st.st_mtime,
+                            "size": st.st_size,
+                            "first": self.files.first(folder / name) if name.endswith(".md") else None})
+        return out
+
+    @staticmethod
+    def action(raw, job, now):
+        """The agents' newest tool call, with paths shown from the worktree or home repo."""
+        if not raw:
+            return None
+        what = raw["what"]
+        for root in (job.get("worktree"), HOME_REPO):
+            if root:
+                what = what.replace(root.rstrip("/") + "/", "")
+        return {"who": raw["who"], "what": what, "age_s": max(0, int(now - raw["at"]))}
+
+    @staticmethod
+    def wall(record, now):
+        start = _iso_seconds(record.get("started"))
+        end = _iso_seconds(record.get("ended")) if record.get("ended") else now
+        return max(0, int(end - start)) if start else 0
+
+    def spec(self, repo, folder, activity, queue, now):
+        spec = self.files.json(folder / "spec.json")
+        if not isinstance(spec, dict):
+            return None
+        spec = dict(spec, repo=repo)
+        finals = []
+        for n in range(1, (spec.get("final_round") or 0) + 1):
+            fd = folder / f"final-{n}"
+            gate = verdict(self.files.first(fd / "checks.md"))
+            finals.append({"n": n, "gate": gate, "reviews": {
+                r: verdict(self.files.first(fd / f"review-{r}.md")) for r in CONFIG["final_reviewers"]
+            } if gate == "PASS" else {}})
+        t = activity.get(f"{repo}/spec-{spec['spec']}", NO_ACTIVITY)
+        spec.update(finals=finals, files=self.listing(folder), active_s=active_seconds(t["stamps"]),
+                    wall_s=self.wall(spec, now), queue=queue.get(str(spec["spec"])))
+        # The spec's own work: its baseline, its final reviews, and the hand-off after a fix merges.
+        spec["locked"] = locked(folder / ".lock")
+        # The same rule as `job finish-spec`: a round the owner's decisions started does not count.
+        spec["final_limit"] = CONFIG["max_rounds"] + spec.get("owner_rounds", 0)
+        if spec.get("stage") in {"final-review", "fixing"}:
+            events = [_stat(folder / "spec.json").st_mtime]
+            fix = _stat(self.dir / repo / "jobs" / str(spec.get("fix_job")) / "job.json") if spec.get("fix_job") else None
+            if fix:
+                events.append(fix.st_mtime)
+            spec["run"] = run_state(spec["locked"], t, events, now)
+            spec["action"] = (command_action(folder, "close-spec: syncing and gating the whole spec branch", now)
+                              if spec["locked"] else self.action(t.get("action"), spec, now)) \
+                if spec["stage"] == "final-review" else None
+        baseline = self.files.text(folder / "baseline.md") or ""
+        if spec.get("baseline") == "accepted":
+            decision = baseline.split("## Owner's decision", 1)
+            if len(decision) == 2:
+                spec["baseline_note"] = clip(" ".join(decision[1].strip().split("\n")[2:]), 300)
+        if spec.get("baseline") == "FAIL":
+            spec["question"] = clip(section(baseline, "Result") or "The baseline failed: see baseline.md.")
+        if spec.get("stage") == "needs-human":
+            spec["question"] = (f"Final review {spec.get('final_round')} still asks for changes after "
+                                f"{spec.get('final_round')} rounds. The findings are in final-{spec.get('final_round')}/.")
+        spec["trade_offs"] = self.undecided(repo, folder, spec)
+        return spec
+
+    def undecided(self, repo, folder, spec):
+        """The trade-offs the owner has yet to decide, with the prompt that starts the decision session.
+
+        They are in the newest final review that ran reviewers (each one carries the earlier
+        ones forward), and count as decided once `decisions.md` is newer than that review.
+        """
+        for k in range(spec.get("final_round") or 0, 0, -1):
+            reviews = sorted((folder / f"final-{k}").glob("review-*.md"))
+            stats = [st for st in map(_stat, reviews) if st]
+            if not stats:
+                continue
+            decided = _stat(folder / "decisions.md")
+            if decided and decided.st_mtime >= max(st.st_mtime for st in stats):
+                return None
+            items = []  # each trade-off's headline: its bold text, else its first line
+            for path in reviews:
+                body = section(self.files.text(path) or "", "Trade-offs")
+                if not body or body.rstrip(".").lower() == "none":
+                    continue
+                entries = [e for e in re.split(r"^(?=\d+\.\s)", body, flags=re.M) if re.match(r"\d+\.\s", e)]
+                for n, entry in enumerate(entries or [body], 1):
+                    bold = re.search(r"\*\*(.+?)\*\*", entry)
+                    title = bold[1] if bold else re.sub(r"^\d+\.\s*", "", entry.strip().splitlines()[0])
+                    items.append({"file": path.relative_to(folder).as_posix(), "n": n,
+                                  "title": clip(title.strip(), 160)})
+            if not items:
+                return None
+            count, first = len(items), items[0]["file"]
+            def rel(p):
+                return os.path.relpath(p, HOME_REPO) if str(p).startswith(HOME_REPO + os.sep) else str(p)
+            prompt = (f"/grill-with-docs Decide the trade-offs final review {k} left on {repo} spec "
+                      f"#{spec['spec']}: the `## Trade-offs` sections of {rel(folder / f'final-{k}')}/review-*.md. "
+                      f"Write ADRs and glossary terms in {rel(spec.get('worktree') or '')}. Then record my "
+                      f"answers with factory/bin/job {repo} decide {spec['spec']}; its --help gives the format.")
+            return {"count": count, "final": k, "file": first, "items": items, "prompt": prompt}
+        return None
+
+    def snapshot(self):
+        with self.lock:
+            now = time.time()
+            activity = self.transcripts.scan()
+            out = {"version": VERSION, "repos": {}, "jobs": [], "specs": [], "queued": [], "problems": []}
+            if not self.dir.is_dir():
+                return out
+            for repo_dir in subdirs(self.dir):
+                repo = repo_dir.name
+                c = CONFIG["repos"].get(repo, {})
+                out["repos"][repo] = {"tracker": c.get("tracker", "github")}
+                q = self.files.json(repo_dir / "queue.json") or {}
+                q_specs = {n: dict(s, age_s=max(0, int(now - (_iso_seconds(s.get("written")) or now))))
+                           for n, s in (q.get("specs") or {}).items()}
+                for folder in subdirs(repo_dir / "jobs"):
+                    try:
+                        job = self.job(repo, folder, activity, now)
+                    except (OSError, KeyError, TypeError, ValueError) as e:
+                        out["problems"].append(f"{repo}/{folder.name}: {e}")
+                        continue
+                    if job:
+                        out["jobs"].append(job)
+                started = set()
+                for folder in subdirs(repo_dir / "specs"):
+                    try:
+                        spec = self.spec(repo, folder, activity, q_specs, now)
+                    except (OSError, KeyError, TypeError, ValueError) as e:
+                        out["problems"].append(f"{repo}/spec-{folder.name}: {e}")
+                        continue
+                    if spec:
+                        out["specs"].append(spec)
+                        started.add(str(spec["spec"]))
+                # Specs the queue saw that have no job yet, so no spec.json.
+                for n, spec_q in sorted(q_specs.items(), key=lambda kv: int(kv[0])):
+                    if n not in started:
+                        out["queued"].append({"repo": repo, "spec": int(n), "title": spec_q.get("title"),
+                                              "url": spec_q.get("url"), "queue": spec_q})
+            out["jobs"].sort(key=lambda j: str(j.get("started")))
+            return out
+
+
+STATE = None  # the State the handler serves; set in main()
+
+
+class Handler(http.server.SimpleHTTPRequestHandler):
+    state_dir = ""  # real path, set in main()
+
+    def end_headers(self):
+        self.send_header("Cache-Control", "no-store")
+        super().end_headers()
+
+    def log_message(self, fmt, *args):
+        pass
+
+    def send_head(self):
+        raw = urllib.parse.urlsplit(self.path).path
+        try:
+            path = urllib.parse.unquote(raw, errors="strict")
+        except UnicodeDecodeError:
+            return self._not_found()
+        if "\x00" in path:
+            return self._not_found()
+
+        if path in ("/", "/dashboard.html"):
+            self.directory = os.path.dirname(DASHBOARD)
+            self.path = "/dashboard.html"
+            return super().send_head()
+
+        if path == "/state.json":
+            body = json.dumps(STATE.snapshot()).encode()
+            self.send_response(200)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            return io.BytesIO(body)
+
+        if path == "/data" or path.startswith("/data/"):
+            rel = path[len("/data"):].lstrip("/")
+            target = os.path.realpath(os.path.join(self.state_dir, rel))
+            inside = target == self.state_dir or target.startswith(self.state_dir + os.sep)
+            if not inside or not os.path.exists(target):
+                return self._not_found()
+            if os.path.isdir(target) and not path.endswith("/"):
+                self.send_response(301)
+                self.send_header("Location", raw + "/")
+                self.send_header("Content-Length", "0")
+                self.end_headers()
+                return None
+            self.directory = self.state_dir
+            self.path = "/" + rel + ("/" if os.path.isdir(target) and rel else "")
+            return super().send_head()
+
+        return self._not_found()
+
+    def translate_path(self, path):
+        # Re-check containment after the base class resolves the path.
+        resolved = super().translate_path(path)
+        base = os.path.realpath(self.directory)
+        real = os.path.realpath(resolved)
+        if real != base and not real.startswith(base + os.sep):
+            return os.path.join(base, ".forbidden-nonexistent")
+        return resolved
+
+    def _not_found(self):
+        self.send_error(404, "Not found")
+        return None
+
+
+def main():
+    global STATE
+    p = argparse.ArgumentParser(description="Serve the software-factory dashboard.")
+    p.add_argument("--port", type=int, default=8000)
+    p.add_argument("--state", default=os.path.join(HOME_REPO, "agent-context", "factory"),
+                   help="state dir (default: <home repo>/agent-context/factory)")
+    args = p.parse_args()
+
+    Handler.state_dir = os.path.realpath(args.state)
+    STATE = State(Handler.state_dir)
+    if not os.path.isfile(DASHBOARD):
+        sys.exit(f"missing {DASHBOARD}")
+    if not os.path.isdir(Handler.state_dir):
+        print(f"note: state dir {Handler.state_dir} does not exist yet", file=sys.stderr)
+
+    try:
+        server = http.server.ThreadingHTTPServer(("127.0.0.1", args.port), Handler)
+    except OSError as e:
+        if e.errno != errno.EADDRINUSE:
+            raise
+        sys.exit(f"port {args.port} is in use, often by a dashboard started earlier. Stop it "
+                 f"(`lsof -nP -iTCP:{args.port} -sTCP:LISTEN` names it), or pass --port <another>.")
+    print(f"Factory dashboard: http://127.0.0.1:{server.server_address[1]}/  (state: {Handler.state_dir})", flush=True)
+    try:
+        server.serve_forever()
+    except KeyboardInterrupt:
+        pass
+    finally:
+        server.server_close()
+
+
+if __name__ == "__main__":
+    main()

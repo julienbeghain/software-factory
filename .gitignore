@@ -1,0 +1,6 @@
+# The repos the factory works on, and its state
+/repos/
+/agent-context/
+
+__pycache__/
+.DS_Store
